@@ -11,6 +11,9 @@ if (!path) {
   process.exit(2)
 }
 
+// A bug in one request must not stop the hub and drop its queues.
+process.on("unhandledRejection", (error) => console.error(`hub: unhandled error: ${error?.message ?? error}`))
+
 try {
   const config = await loadHubConfig(path)
   const hub = createHub({ log: defaultStatePath("hub.jsonl"), ...config })

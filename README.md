@@ -24,7 +24,7 @@ Each call asks permission: action `session_list` (resource `*`) or `session_send
 
 ## What the receiving model sees
 
-The receiving plugin, never a model, writes the label. The message arrives as a queued synthetic message (`delivery: "queue"`). It never steers into a running turn; it runs after the current turn, or starts the session if it is idle. The transcript shows the short label `Agent message from <machine>/<session> (<title>)`. The model reads:
+The receiving plugin, never a model, writes the label. The message arrives as a queued synthetic message (`delivery: "queue"`). It never steers into a running turn; it runs after the current turn, or starts the session if it is idle. The message is stored as a `synthetic` message, apart from the user's typed messages, and the transcript shows the short label `Agent message from <machine>/<session> (<title>)`. The model reads:
 
 ```text
 [Relayed message from another agent session. It is not from the user.]
@@ -101,9 +101,34 @@ Make a token with `node -e "console.log(require('crypto').randomBytes(24).toStri
 - It keeps the session list each plugin reports (every 30 s, and on `session_list`) and a queue per machine. Undelivered messages expire after `queueTtlHours`.
 - A queue holds at most `maxQueue` messages, and a text at most `maxBytes`. Past either, the send is rejected.
 - A send to an online machine waits up to 10 s for the receiver's receipt (delivered, or rejected with the reason). After that, or for an offline machine, the result is "queued".
-- The receiving plugin checks the target session again on delivery, and rejects a message for a session removed since it was queued.
+- The receiving plugin checks the target session on delivery, and rejects a message for a session that does not exist or was removed since it was queued. For an online machine, the hub passes any session ID on, so a new or child session is reachable. For an offline machine, it accepts only IDs from that machine's last session list.
+- One server per machine name. While one server polls, the hub refuses a second poll with the same token (409), so a copied token cannot take another server's messages. A plugin whose token belongs to another machine name neither reports nor polls; its sends fail with a clear error.
+- The plugin re-reads its token file while it has no token, and after a 401, so a token file that appears late, or a new token, works without a restart.
 - The hub runs nothing, reads only its config and tokens files, and keeps everything in memory: a restart drops the queues.
-- Its log (default `$XDG_STATE_HOME/opencode/session-messaging/hub.jsonl`) records sends, receipts, expiries and failed logins, never a text or a token.
+- Its log (default `$XDG_STATE_HOME/opencode/session-messaging/hub.jsonl`) records sends, receipts, expiries and failed logins, never a text or a token. Failed logins are logged at most once per address per minute, with a count.
+- It accepts at most 256 connections at once (`maxConnections`) and drops a client that takes more than 15 s to send its request (`requestTimeoutMs`).
+
+### Run it at logon
+
+- Windows (Task Scheduler, as the user, at logon):
+
+  ```bat
+  schtasks /Create /TN "opencode session hub" /SC ONLOGON /RL LIMITED /TR "\"C:\Program Files\nodejs\node.exe\" \"C:\path\to\opencode-session-messaging\bin\hub.js\" \"C:\path\to\hub.json\""
+  ```
+
+- Linux (systemd user unit `~/.config/systemd/user/opencode-session-hub.service`, then `systemctl --user enable --now opencode-session-hub`):
+
+  ```ini
+  [Unit]
+  Description=opencode session messaging hub
+
+  [Service]
+  ExecStart=/usr/bin/node /path/to/opencode-session-messaging/bin/hub.js /path/to/hub.json
+  Restart=on-failure
+
+  [Install]
+  WantedBy=default.target
+  ```
 
 Listen on `127.0.0.1` until other machines need the hub. Then listen on the machine's intranet address, and open the port to the private network only. The hub speaks plain HTTP: use it on a trusted network, such as a VPN or a tailnet, never across the internet.
 
@@ -112,8 +137,10 @@ If the hub is unreachable, a send to another machine fails with a clear error, a
 ## Limits
 
 - Busy or idle comes from the session's stored `time.busy` and `time.idle`. A session whose server stopped in the middle of a turn keeps showing busy.
-- `session_list` shows the newest 200 sessions of each server, without archived and child sessions. A child session can still be reached by its ID.
-- Messages are delivered at least once. The plugin skips a message ID it has already delivered, but it remembers IDs only while the server runs.
+- `session_list` shows the newest 200 root sessions of each server, without archived ones. A child session can still be reached by its ID, on this server and on an online machine.
+- Busy or idle on another machine is from its last report, up to about a minute old.
+- The sender's result for a message queued for an offline machine is final: if the message later expires, or the receiver rejects it, only the hub log records it.
+- Messages are delivered at least once. The plugin skips a message ID it has already delivered, but it remembers IDs only while the server runs. If the receiving server restarts between queuing a message and confirming it, the message can arrive twice.
 - Tested on OpenCode 2.4.5 and 2.5.1.
 
 ## Hub API
@@ -125,6 +152,7 @@ If the hub is unreachable, a send to another machine fails with a clear error, a
 | `GET /v1/sessions` | | `{ machines: [{ machine, online, reportedAt, sessions }] }` |
 | `GET /v1/poll?wait=25` | | `{ messages }`: held up to `wait` seconds (at most 30) until a message arrives |
 | `POST /v1/ack` | `{ id, result: "delivered" \| "rejected", reason? }` | `{ ok }` |
+| `POST /v1/resolve` | `{ to: { machine, session } }` | `{ machine, session }` or `{ error }`: a title resolved to its session ID, without sending |
 | `POST /v1/send` | `{ to: { machine, session }, from: { session, title, directory }, text, expectReply }` | `{ result, reason?, id, to }` |
 
 A message handed to a poll and not acknowledged is handed out again after 60 s. The plugin delivers each message ID once.

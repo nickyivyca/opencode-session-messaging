@@ -22,7 +22,15 @@ export const HUB_DEFAULTS = {
   maxPollMs: 30_000,
   // A message handed to a poll is not handed out again for this long unless acknowledged.
   redeliverMs: 60_000,
+  // Open connections the hub accepts at once, and how long a client may take to send its request.
+  maxConnections: 256,
+  requestTimeoutMs: 15_000,
 }
+
+// The plugin's send request times out after 30 s; a receipt wait must end well before that.
+const MAX_ACK_WAIT_MS = 15_000
+// One auth-failure log line per remote address per minute, with a count.
+const AUTH_LOG_WINDOW_MS = 60_000
 
 const MIN_TOKEN_LENGTH = 16
 
@@ -70,10 +78,12 @@ class HttpError extends Error {
  */
 export function createHub(config) {
   const settings = { ...HUB_DEFAULTS, ...config }
+  settings.ackWaitMs = Math.min(Math.max(Number(settings.ackWaitMs) || 0, 0), MAX_ACK_WAIT_MS)
   const log = createLog(settings.log === false ? undefined : expandHome(settings.log))
   const now = settings.now ?? Date.now
   const machines = new Map()
   const receipts = new Map()
+  const authFailures = new Map()
 
   const machineState = (name) => {
     let state = machines.get(name)
@@ -96,7 +106,8 @@ export function createHub(config) {
   }
 
   const readBody = async (request) => {
-    const limit = settings.maxBytes * 2 + 64 * 1024
+    // JSON escapes a control character as six bytes, so allow for that before the text-size check.
+    const limit = settings.maxBytes * 6 + 64 * 1024
     const chunks = []
     let size = 0
     for await (const chunk of request) {
@@ -145,8 +156,10 @@ export function createHub(config) {
     if (!session) return { error: "no target session" }
     const state = machineState(machine)
     if (SESSION_RE.test(session)) {
-      if (state.sessions && !state.sessions.some((item) => item.id === session)) {
-        return { error: `unknown session ${session} on ${machine}` }
+      // An online machine checks the ID itself on delivery and answers with a receipt: its last
+      // report can miss a new session or a child session. Only an offline machine's list decides.
+      if (!isOnline(state) && state.sessions && !state.sessions.some((item) => item.id === session)) {
+        return { error: `unknown session ${session} on ${machine} (offline; not in its last session list)` }
       }
       return { machine, session }
     }
@@ -159,6 +172,14 @@ export function createHub(config) {
 
   const routes = {
     "GET /v1/whoami": async (machine) => ({ machine }),
+
+    // Resolves a target to machine and session ID without sending, so the sender's permission
+    // check can name the session ID.
+    "POST /v1/resolve": async (_machine, request) => {
+      const body = await readBody(request)
+      const target = resolveTarget(body.to)
+      return target.error ? { error: target.error } : { machine: target.machine, session: target.session }
+    },
 
     "POST /v1/report": async (machine, request) => {
       const body = await readBody(request)
@@ -190,6 +211,12 @@ export function createHub(config) {
 
     "GET /v1/poll": async (machine, request, url) => {
       const state = machineState(machine)
+      // One server per machine name: a second server with the same token would take the first
+      // one's messages and replace its session list.
+      if (state.polls.size > 0) {
+        void log({ event: "poll_refused", machine, remote: request.socket.remoteAddress })
+        throw new HttpError(409, `another server is already connected as ${machine}; each server needs its own machine name and token`)
+      }
       state.lastPoll = now()
       const waitMs = Math.min(Math.max(Number(url.searchParams.get("wait") ?? 25) * 1000 || 0, 0), settings.maxPollMs)
       let messages = takeDeliverable(state)
@@ -284,20 +311,36 @@ export function createHub(config) {
     },
   }
 
-  const server = createServer(async (request, response) => {
-    const url = new URL(request.url ?? "/", "http://hub")
+  const logAuthFailure = (remote) => {
+    const at = now()
+    const entry = authFailures.get(remote)
+    if (entry && at - entry.since < AUTH_LOG_WINDOW_MS) {
+      entry.count++
+      return
+    }
+    if (entry && entry.count > 0) void log({ event: "auth_failed", remote, count: entry.count, sinceLast: true })
+    authFailures.set(remote, { since: at, count: 0 })
+    if (authFailures.size > 1000) authFailures.delete(authFailures.keys().next().value)
+    void log({ event: "auth_failed", remote })
+  }
+
+  const handle = async (request, response) => {
     const reply = (status, body) => {
-      if (response.headersSent) return
+      if (response.headersSent || response.destroyed) return
       response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" })
       response.end(JSON.stringify(body))
     }
     try {
-      const route = routes[`${request.method} ${url.pathname}`]
+      const raw = typeof request.url === "string" ? request.url : "/"
+      const query = raw.indexOf("?")
+      const pathname = query < 0 ? raw : raw.slice(0, query)
+      const url = { pathname, searchParams: new URLSearchParams(query < 0 ? "" : raw.slice(query + 1)) }
+      const route = routes[`${request.method} ${pathname}`]
       let machine
       try {
         machine = authenticate(request)
       } catch (error) {
-        void log({ event: "auth_failed", remote: request.socket.remoteAddress, path: url.pathname })
+        logAuthFailure(String(request.socket.remoteAddress ?? "unknown"))
         throw error
       }
       if (!route) throw new HttpError(404, "not found")
@@ -305,7 +348,19 @@ export function createHub(config) {
     } catch (error) {
       reply(error instanceof HttpError ? error.status : 500, { error: error instanceof HttpError ? error.message : "internal error" })
     }
+  }
+
+  const server = createServer((request, response) => {
+    handle(request, response).catch(() => {
+      if (!response.headersSent && !response.destroyed) {
+        response.writeHead(500, { "content-type": "application/json" })
+        response.end('{"error":"internal error"}')
+      }
+    })
   })
+  server.maxConnections = settings.maxConnections
+  server.requestTimeout = settings.requestTimeoutMs
+  server.headersTimeout = Math.min(settings.requestTimeoutMs, 10_000)
 
   return {
     server,

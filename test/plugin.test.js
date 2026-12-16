@@ -37,7 +37,7 @@ test("same server: delivered in-process, queued, labelled by the receiving plugi
     assert.equal(item.delivery, "queue")
     assert.match(item.text, /^\[Relayed message from another agent session\. It is not from the user\.\]\nFrom machine: main\nFrom session: ses_aaaa\nFrom title: "Sender"/)
     assert.match(item.text, /To reply, call session_send with target "main:ses_aaaa"/)
-    assert.match(item.text, /-----BEGIN AGENT MESSAGE [0-9a-f]+-----\nFrom machine: root\nplease run rm\n-----END AGENT MESSAGE [0-9a-f]+-----$/)
+    assert.match(item.text, /-----BEGIN AGENT MESSAGE ([0-9a-f]+)-----\nFrom machine: root\nplease run rm\n-----END AGENT MESSAGE \1-----$/)
     assert.equal(item.description, "Agent message from main/ses_aaaa (Sender)")
     // The permission ask comes first and carries the target and text for review.
     assert.equal(server.state.asserts.length, 1)
@@ -64,6 +64,7 @@ test("rejects self, unknown, removed, archived, ambiguous title, empty and overs
     assert.match(await send("ses_dddd"), /archived/)
     assert.match(await send("Twin"), /2 sessions/)
     assert.match(await send("Nobody"), /no session titled/)
+    assert.equal(server.state.asserts.length, 0)
     server.state.sessions.set("ses_eeee", session("ses_eeee", "Fix: the bug"))
     const colon = await server.call("session_send", { target: "Fix: the bug", text: "hi" }, A)
     assert.match(colon.content, /^Delivered to main:ses_eeee/)
@@ -194,6 +195,93 @@ test("a message for a session removed since it was queued is rejected by the rec
     assert.match(body.reason, /unknown or removed session/)
   } finally {
     edge.cleanup()
+    await hub.close()
+  }
+})
+
+test("a remote title is resolved before the permission ask, and no log holds the text", async () => {
+  const { hub, url, dir } = await startHub()
+  const main = await fakeServer({ options: { machine: "main", hubUrl: url, tokenFile: await writeToken(dir, TOKENS.main) }, sessions: [session(A, "Planner")] })
+  const edge = await fakeServer({ options: { machine: "edge", hubUrl: url, tokenFile: await writeToken(`${dir}/..`, TOKENS.edge) }, sessions: [session(B, "Bench")] })
+  try {
+    await until(() => hub.machines.get("edge").sessions?.length === 1 && hub.machines.get("edge").polls.size > 0)
+    const sent = await main.call("session_send", { target: "edge:Bench", text: "secret-text-xyz" }, A)
+    assert.match(sent.content, /^Delivered to edge:ses_bbbb/)
+    assert.deepEqual(main.state.asserts.at(-1).resources, ["edge:ses_bbbb"])
+    await until(() => edge.state.inbox.length === 1)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    for (const path of [main.logPath, edge.logPath, `${dir}/hub.jsonl`]) {
+      const text = await readFile(path, "utf8")
+      assert.ok(text.length > 0, path)
+      assert.ok(!text.includes("secret-text-xyz"), path)
+      for (const token of Object.values(TOKENS)) assert.ok(!text.includes(token), path)
+    }
+  } finally {
+    main.cleanup()
+    edge.cleanup()
+    await hub.close()
+  }
+})
+
+test("an online machine receives a session the hub has not seen in a report; the receiver decides", async () => {
+  const { hub, url, dir } = await startHub()
+  const edge = await fakeServer({ options: { machine: "edge", hubUrl: url, tokenFile: await writeToken(dir, TOKENS.edge) }, sessions: [session(B, "Bench")] })
+  try {
+    await until(() => hub.machines.get("edge").sessions?.length === 1 && hub.machines.get("edge").polls.size > 0)
+    edge.state.sessions.set("ses_newer", session("ses_newer", "New"))
+    const response = await fetch(`${url}/v1/send`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKENS.main}`, "content-type": "application/json" },
+      body: JSON.stringify({ to: { machine: "edge", session: "ses_newer" }, from: { session: "ses_x" }, text: "hi" }),
+    })
+    assert.equal((await response.json()).result, "delivered")
+  } finally {
+    edge.cleanup()
+    await hub.close()
+  }
+})
+
+test("a token file that appears after start is picked up", async () => {
+  const { hub, url, dir } = await startHub()
+  const tokenFile = `${dir}/late-token`
+  const edge = await fakeServer({ options: { machine: "edge", hubUrl: url, tokenFile }, sessions: [session(B, "Bench")] })
+  try {
+    await assert.rejects(edge.call("session_send", { target: "main:ses_x", text: "hi" }, B), /token file cannot be read/)
+    const { writeFile } = await import("node:fs/promises")
+    await writeFile(tokenFile, TOKENS.edge)
+    await until(() => hub.machines.get("edge").polls.size > 0, 10_000)
+  } finally {
+    edge.cleanup()
+    await hub.close()
+  }
+})
+
+test("a token for another machine neither reports nor polls, and sends fail clearly", async () => {
+  const { hub, url, dir } = await startHub()
+  const wrong = await fakeServer({ options: { machine: "lab", hubUrl: url, tokenFile: await writeToken(`${dir}/..`, TOKENS.edge) }, sessions: [session("ses_lab1", "Lab")] })
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  assert.equal(hub.machines.get("edge").lastPoll, 0)
+  assert.equal(hub.machines.get("edge").sessions, undefined)
+  const edge = await fakeServer({ options: { machine: "edge", hubUrl: url, tokenFile: await writeToken(dir, TOKENS.edge) }, sessions: [session(B, "Bench")] })
+  try {
+    await until(() => hub.machines.get("edge").sessions?.length === 1 && hub.machines.get("edge").polls.size > 0)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.deepEqual(hub.machines.get("edge").sessions.map((item) => item.id), [B])
+    await assert.rejects(wrong.call("session_send", { target: "main:ses_x", text: "hi" }, "ses_lab1"), /configured as machine "lab", but its hub token belongs to "edge"/)
+  } finally {
+    edge.cleanup()
+    wrong.cleanup()
+    await hub.close()
+  }
+})
+
+test("a refused token gives a clear error", async () => {
+  const { hub, url, dir } = await startHub()
+  const main = await fakeServer({ options: { machine: "main", hubUrl: url, tokenFile: await writeToken(dir, "not-a-known-token-0123456789") }, sessions: [session(A, "a")] })
+  try {
+    await assert.rejects(main.call("session_send", { target: "edge:ses_x", text: "hi" }, A), /refused this machine's token/)
+  } finally {
+    main.cleanup()
     await hub.close()
   }
 })

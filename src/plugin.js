@@ -109,25 +109,31 @@ export function parseTarget(target, thisMachine) {
 function createHubClient(node) {
   const { settings, log } = node
   let token
-  let tokenLoaded
   let stopped = false
   let whoami
   let lastError
   const abort = new AbortController()
 
-  const loadToken = async () => {
-    try {
-      token = (await readFile(settings.tokenFile, "utf8")).trim()
-      if (!token) throw Object.assign(new Error("empty"), { code: "EMPTY" })
-    } catch (error) {
-      token = undefined
-      lastError = `the hub token file cannot be read (${error?.code ?? "invalid"})`
-      void log({ event: "hub_token_unreadable", error: error?.code ?? "invalid" })
-    }
-  }
+  // Read again whenever no token is loaded (a file that appears late) and after a 401 (a new token).
+  let loading
+  const loadToken = () =>
+    (loading ??= (async () => {
+      try {
+        const text = (await readFile(settings.tokenFile, "utf8")).trim()
+        if (!text) throw Object.assign(new Error("empty"), { code: "EMPTY" })
+        if (text !== token) whoami = undefined
+        token = text
+      } catch (error) {
+        token = undefined
+        lastError = `the hub token file cannot be read (${error?.code ?? "invalid"})`
+        void log({ event: "hub_token_unreadable", error: error?.code ?? "invalid" })
+      } finally {
+        loading = undefined
+      }
+    })())
 
   const request = async (method, path, body, timeoutMs = REQUEST_TIMEOUT_MS) => {
-    await (tokenLoaded ??= loadToken())
+    if (!token) await loadToken()
     if (!token) throw new Error(lastError ?? "the hub token is not loaded")
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(timeoutMs)])
     let response
@@ -142,19 +148,23 @@ function createHubClient(node) {
       throw new Error(`the message hub at ${settings.hubUrl} is unreachable (${error?.name === "TimeoutError" ? "timed out" : oneLine(String(error?.message ?? error), 120)})`)
     }
     const payload = await response.json().catch(() => ({}))
-    if (response.status === 401) throw new Error("the message hub refused this machine's token")
+    if (response.status === 401) {
+      token = undefined
+      throw new Error("the message hub refused this machine's token")
+    }
     if (!response.ok) throw new Error(`the message hub answered ${response.status}: ${oneLine(String(payload.error ?? ""), 200)}`)
     return payload
   }
 
-  const report = async () => {
+  const report = async (timeoutMs = REQUEST_TIMEOUT_MS) => {
+    if (whoami !== settings.machine) return
     const sessions = (await node.localSessions()).map(({ archived, child, ...item }) => item)
-    await request("POST", "/v1/report", { sessions })
+    await request("POST", "/v1/report", { sessions }, timeoutMs)
   }
 
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.())
+
   const loop = async () => {
-    await (tokenLoaded ??= loadToken())
-    if (!token) return
     let backoff = 2_000
     let nextReport = 0
     while (!stopped) {
@@ -165,6 +175,14 @@ function createHubClient(node) {
             lastError = `this server is configured as machine "${settings.machine}", but its hub token belongs to "${whoami}"`
             void log({ event: "machine_mismatch", configured: settings.machine, token: whoami })
           }
+        }
+        // A token for another machine would take that machine's messages: neither report nor poll.
+        // Check again later, with the token file read again.
+        if (whoami !== settings.machine) {
+          await pause(60_000)
+          token = undefined
+          whoami = undefined
+          continue
         }
         if (Date.now() >= nextReport) {
           await report().catch((error) => void log({ event: "report_failed", error: oneLine(String(error?.message ?? error), 200) }))
@@ -181,7 +199,7 @@ function createHubClient(node) {
       } catch (error) {
         if (stopped) break
         void log({ event: "hub_error", error: oneLine(String(error?.message ?? error), 200) })
-        await new Promise((resolve) => setTimeout(resolve, backoff).unref?.())
+        await pause(backoff)
         backoff = Math.min(backoff * 2, 30_000)
       }
     }
@@ -199,10 +217,14 @@ function createHubClient(node) {
       if (whoami && whoami !== settings.machine) throw new Error(lastError)
       return request("POST", "/v1/send", body, 30_000)
     },
+    async resolve(to) {
+      if (whoami && whoami !== settings.machine) throw new Error(lastError)
+      return request("POST", "/v1/resolve", { to }, 5_000)
+    },
     async machines() {
       return (await request("GET", "/v1/sessions", undefined, 5_000)).machines ?? []
     },
-    report,
+    report: (timeoutMs) => report(timeoutMs),
   }
 }
 
@@ -220,11 +242,16 @@ function createNode(settings) {
 
   node.localSessions = async () => {
     const session = node.context().session
+    // Root sessions only, so child sessions do not push older root sessions out of the limit.
     let listed
     try {
-      listed = unwrap(await session.list({ limit: LIST_LIMIT, archived: false }))
+      listed = unwrap(await session.list({ limit: LIST_LIMIT, archived: false, parentID: null }))
     } catch {
-      listed = unwrap(await session.list())
+      try {
+        listed = unwrap(await session.list({ limit: LIST_LIMIT, archived: false }))
+      } catch {
+        listed = unwrap(await session.list())
+      }
     }
     const items = Array.isArray(listed) ? listed : Array.isArray(listed?.items) ? listed.items : []
     return items.map(summarize).filter((item) => !item.archived && !item.child)
@@ -346,7 +373,7 @@ export function createPlugin(holder = globalThis) {
           }
           if (node.hub) {
             try {
-              await node.hub.report().catch(() => undefined)
+              void node.hub.report(5_000).catch(() => undefined)
               for (const entry of await node.hub.machines()) {
                 if (entry.machine === machine) continue
                 lines.push(`Machine ${entry.machine} (${entry.online ? "online" : "offline"}${entry.reportedAt ? `, list from ${entry.reportedAt}` : ", no list yet"}):`)
@@ -388,7 +415,7 @@ export function createPlugin(holder = globalThis) {
               target.session = whole
             }
           }
-          const rawTo = `${target.machine}:${target.session}`
+          const rawTo = oneLine(`${target.machine}:${target.session}`, 200)
           if (!text) return rejected(rawTo, "the text is empty")
           if (bytes > maxBytes) return rejected(rawTo, `the text is ${bytes} bytes; the limit is ${maxBytes}`)
 
@@ -402,6 +429,19 @@ export function createPlugin(holder = globalThis) {
             if (localInfo.id === call.sessionID) return rejected(to, "that is your own session")
           } else if (!node.hub) {
             return rejected(rawTo, "no message hub is configured, so only sessions on this machine can be reached")
+          } else {
+            // Resolve a title on the other machine first, so the permission check names the session ID.
+            let resolved
+            try {
+              resolved = await node.hub.resolve({ machine: target.machine, session: target.session })
+            } catch (error) {
+              void log({ ...record, to: rawTo, result: "failed", reason: oneLine(String(error?.message ?? error), 200) })
+              throw new Error(`session_send: not sent to ${rawTo}: ${error.message}. Nothing was queued.`)
+            }
+            if (resolved.error) return rejected(rawTo, resolved.error)
+            target.machine = resolved.machine
+            target.session = resolved.session
+            to = `${resolved.machine}:${resolved.session}`
           }
 
           await context.permission.assert({

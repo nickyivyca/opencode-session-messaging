@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
+import { connect } from "node:net"
 import { join } from "node:path"
 import { test } from "node:test"
 import { parseTokens } from "../src/hub.js"
@@ -119,6 +120,78 @@ test("queued messages expire after the time limit", async () => {
     const { body } = await api(url, TOKENS.edge)("GET", "/v1/poll?wait=0")
     assert.equal(body.messages.length, 0)
     assert.equal(hub.machines.get("edge").queue.length, 0)
+  } finally {
+    await hub.close()
+  }
+})
+
+test("a bad token on send gets 401 and queues nothing", async () => {
+  const { hub, url } = await startHub()
+  try {
+    const sent = await api(url, "wrong-token-0123456789")("POST", "/v1/send", { to: { machine: "edge", session: "ses_t" }, from: { session: "ses_me" }, text: "hi" })
+    assert.equal(sent.status, 401)
+    assert.equal(hub.machines.get("edge").queue.length, 0)
+  } finally {
+    await hub.close()
+  }
+})
+
+test("a malformed request path does not stop the hub", async () => {
+  const { hub, url } = await startHub()
+  try {
+    const { port } = new URL(url)
+    for (const path of ["//", "//@", "//[", "//%"]) {
+      await new Promise((resolve) => {
+        const socket = connect(Number(port), "127.0.0.1", () => socket.end(`GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`))
+        socket.on("data", () => socket.destroy())
+        socket.on("close", resolve)
+        socket.on("error", resolve)
+      })
+    }
+    assert.equal((await api(url, TOKENS.main)("GET", "/v1/whoami")).body.machine, "main")
+  } finally {
+    await hub.close()
+  }
+})
+
+test("failed logins are logged once per address per minute, without the path", async () => {
+  const { hub, url, dir } = await startHub()
+  try {
+    for (let i = 0; i < 30; i++) await api(url)("GET", `/${"x".repeat(2000)}`)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const lines = (await readFile(join(dir, "hub.jsonl"), "utf8")).split("\n").filter((line) => line.includes("auth_failed"))
+    assert.equal(lines.length, 1)
+    assert.ok(!lines[0].includes("xxxx"))
+  } finally {
+    await hub.close()
+  }
+})
+
+test("a second server polling as the same machine is refused", async () => {
+  const { hub, url } = await startHub()
+  try {
+    const edge = api(url, TOKENS.edge)
+    const first = edge("GET", "/v1/poll?wait=2")
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal((await edge("GET", "/v1/poll?wait=0")).status, 409)
+    assert.equal((await first).status, 200)
+  } finally {
+    await hub.close()
+  }
+})
+
+test("a machine cannot acknowledge another machine's message; an offline machine's unknown ID is rejected", async () => {
+  const { hub, url } = await startHub()
+  try {
+    await api(url, TOKENS.edge)("POST", "/v1/report", { sessions: [{ id: "ses_t", title: "T" }] })
+    const sent = await api(url, TOKENS.main)("POST", "/v1/send", { to: { machine: "edge", session: "ses_t" }, from: { session: "ses_me" }, text: "hi" })
+    assert.equal(sent.body.result, "queued")
+    assert.equal((await api(url, TOKENS.main)("POST", "/v1/ack", { id: sent.body.id, result: "delivered" })).body.ok, false)
+    assert.equal(hub.machines.get("edge").queue.length, 1)
+    const unknown = await api(url, TOKENS.main)("POST", "/v1/send", { to: { machine: "edge", session: "ses_other" }, from: { session: "ses_me" }, text: "hi" })
+    assert.match(unknown.body.reason, /unknown session ses_other on edge \(offline/)
+    const resolved = await api(url, TOKENS.main)("POST", "/v1/resolve", { to: { machine: "edge", session: "T" } })
+    assert.deepEqual(resolved.body, { machine: "edge", session: "ses_t" })
   } finally {
     await hub.close()
   }

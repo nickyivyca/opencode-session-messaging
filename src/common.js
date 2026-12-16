@@ -44,6 +44,11 @@ export function byteLength(text) {
 /** One line of printable text: control characters become spaces, then the length is capped. */
 export function oneLine(value, max = 200) {
   if (typeof value !== "string") return ""
-  const flat = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim()
+  // Control characters, line and paragraph separators, and the invisible format characters
+  // (zero-width and bidi controls) that could make a field read differently from what it holds.
+  const flat = value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+    .trim()
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
