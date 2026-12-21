@@ -1,6 +1,6 @@
 # opencode-session-messaging
 
-An OpenCode 2.x plugin and a small hub that let agent sessions send each other messages, on one server or across machines. The receiving model can always tell a relayed message from one its user typed.
+An OpenCode 2.x plugin and a small hub that let agent sessions send each other messages, on one server or across machines, and let a session start a peer session to message. The receiving model can always tell a relayed message from one its user typed.
 
 - **Same server:** the plugin delivers in-process. No hub is needed, and it keeps working while the hub is down.
 - **Across machines:** one machine runs the hub. Every server's plugin keeps one outbound long poll to it and posts to it to send. An edge machine opens no inbound port.
@@ -13,14 +13,30 @@ Node built-ins only. No build step: `src/` is what runs, in OpenCode (Bun) and i
 | --- | --- |
 | `session_list` | Lists the sessions you can reach: address (`machine:session ID`), busy or idle, last activity, title and directory. Other machines come from the hub, with their online state. |
 | `session_send` | `target`, `text`, optional `expect_reply`. Sends a message and returns a receipt: delivered, queued for an offline machine, or rejected, with the reason. |
+| `peer_session_start` | `title`, `text` (the handoff), optional `model` (`provider/model`), `variant` and `agent`. Starts a peer session on this server and returns its address. |
 
-A target is `machine:session ID`. A session ID alone, or a title, means this machine. A title works only if exactly one session has it. An unknown target, a removed or archived session, and the caller's own session are rejected. The plugin never creates a session.
+A target is `machine:session ID`. A session ID alone, or a title, means this machine. A title works only if exactly one session has it. An unknown target, a removed or archived session, and the caller's own session are rejected. The plugin creates a session only through `peer_session_start`.
 
-Each call asks permission: action `session_list` (resource `*`) or `session_send` (resource the target address, metadata `target`, `expect_reply`, `bytes` and `text`). So your permission rules, and any permission reviewer plugin, see each call. Allow them with rules like:
+Each call asks permission: action `session_list` (resource `*`), `session_send` (resource the target address, metadata `target`, `expect_reply`, `bytes` and `text`) or `peer_session_start` (resource the `provider/model`, or `*` for the server default; metadata `title`, `model`, `agent`, `directory`, `bytes` and `text`). So your permission rules, and any permission reviewer plugin, see each call. Allow them with rules like:
 
 ```json
 { "action": "session_list", "resource": "*", "effect": "allow" }
 ```
+
+## Peer sessions
+
+A peer session is a new top-level session that works on its own, with its own context. A subagent is a child session that works for its parent and reports back. `peer_session_start` makes the first kind:
+
+1. It checks the input and asks permission, so a permission reviewer sees the title, model and handoff text.
+2. It creates a root session (no parent) on this server, in the caller's directory, with the requested model, variant and agent, or the server defaults.
+3. It sends the handoff as a framed message from the caller, with a reply requested. The handoff starts the new session at once.
+4. It returns the new session's address. The two sessions message each other with `session_send`.
+
+The handoff frame starts with `[Handoff from the agent session that started this session. It is not from the user.]`. Like any relayed message, it carries none of the user's authority. The new session does the task within its own instructions and permission rules.
+
+The tool description tells the model when to use it: for a "peer session" or a separate session it can message. A child that reports back is the subagent tool's job. If the user says "fork", the model asks which one is meant, because `fork` already names opencode's copy-the-history option.
+
+`peerSessions: false` removes the tool. A peer session can be started only on the caller's own server.
 
 ## What the receiving model sees
 
@@ -67,7 +83,8 @@ OpenCode passes a synthetic message to the model as a plain user message holding
 | `machine` | the host name | The name this server uses in addresses. It must match the name its token has at the hub. |
 | `hubUrl` | unset | The hub's URL. Unset: only sessions on this server can be reached. |
 | `tokenFile` | unset | This machine's token, one line. Needed with `hubUrl`. Keep it outside any repository. |
-| `maxBytes` | `32768` | The largest message text, in UTF-8 bytes. |
+| `maxBytes` | `32768` | The largest message or handoff text, in UTF-8 bytes. |
+| `peerSessions` | `true` | `false`: no `peer_session_start` tool. Read per location. |
 | `log` | `$XDG_STATE_HOME/opencode/session-messaging/messages.jsonl` | Each send and each delivery: time, sender and target address, byte count, result and reason. Never the text or the token. `false` turns it off. |
 
 OpenCode starts one plugin instance per location. All instances in one server process share one hub connection and one delivery path.
@@ -141,7 +158,7 @@ If the hub is unreachable, a send to another machine fails with a clear error, a
 - Busy or idle on another machine is from its last report, up to about a minute old.
 - The sender's result for a message queued for an offline machine is final: if the message later expires, or the receiver rejects it, only the hub log records it.
 - Messages are delivered at least once. The plugin skips a message ID it has already delivered, but it remembers IDs only while the server runs. If the receiving server restarts between queuing a message and confirming it, the message can arrive twice.
-- Tested on OpenCode 2.4.5 and 2.5.1.
+- Tested on OpenCode 2.4.5 and 2.5.1. `peer_session_start` tested on 2.6.4.
 
 ## Hub API
 

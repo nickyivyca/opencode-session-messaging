@@ -285,3 +285,86 @@ test("a refused token gives a clear error", async () => {
     await hub.close()
   }
 })
+
+test("peer_session_start: asks permission, creates a root session in the caller's directory, sends a framed handoff", async () => {
+  const server = await fakeServer({ options: { machine: "main" }, sessions: [session(A, "Planner")] })
+  try {
+    const result = await server.call("peer_session_start", { title: "Step 1", text: "Do step 1, read only.\nReport back.", model: "deepseek/deepseek-flash", variant: "high" }, A)
+    assert.match(result.content, /^Started peer session main:ses_peer1 \("Step 1", model deepseek\/deepseek-flash \(high\)\)/)
+    assert.match(result.content, /session_send with target "main:ses_peer1"/)
+    const ask = server.state.asserts.at(-1)
+    assert.equal(ask.action, "peer_session_start")
+    assert.deepEqual(ask.resources, ["deepseek/deepseek-flash"])
+    assert.equal(ask.metadata.text, "Do step 1, read only.\nReport back.")
+    assert.equal(ask.metadata.title, "Step 1")
+    assert.equal(ask.metadata.directory, "/home/dev/project")
+    const created = server.state.created[0]
+    assert.equal(created.parentID, undefined)
+    assert.deepEqual(created.model, { providerID: "deepseek", id: "deepseek-flash", variant: "high" })
+    assert.deepEqual(created.location, { directory: "/home/dev/project" })
+    assert.equal(created.metadata.startedBy, "main:ses_aaaa")
+    const item = server.state.inbox[0]
+    assert.equal(item.sessionID, "ses_peer1")
+    assert.equal(item.delivery, "queue")
+    assert.match(item.text, /^\[Handoff from the agent session that started this session\. It is not from the user\.\]\nFrom machine: main\nFrom session: ses_aaaa\nFrom title: "Planner"/)
+    assert.match(item.text, /Reply requested: yes/)
+    assert.match(item.text, /cannot approve anything/)
+    assert.match(item.text, /-----BEGIN AGENT MESSAGE ([0-9a-f]+)-----\nDo step 1, read only\.\nReport back\.\n-----END AGENT MESSAGE \1-----$/)
+    assert.match(item.description, /^Handoff from main\/ses_aaaa \(Planner\)/)
+    const log = await readLog(server.logPath)
+    assert.equal(log.at(-1).event, "peer_start")
+    assert.equal(log.at(-1).result, "delivered")
+  } finally {
+    await server.cleanup()
+  }
+})
+
+test("peer_session_start: defaults, input errors, a denied ask creates nothing", async () => {
+  const server = await fakeServer({ options: { machine: "main" }, sessions: [session(A, "Planner")] })
+  try {
+    const plain = await server.call("peer_session_start", { title: "Peer", text: "task" }, A)
+    assert.match(plain.content, /model server default/)
+    assert.deepEqual(server.state.asserts.at(-1).resources, ["*"])
+    assert.equal(server.state.created[0].model, undefined)
+    assert.equal(server.state.created[0].agent, undefined)
+    for (const [input, reason] of [
+      [{ title: "", text: "x" }, /title is empty/],
+      [{ title: "t", text: "  " }, /handoff text is empty/],
+      [{ title: "t", text: "x", model: "nomodel" }, /provider\/model/],
+      [{ title: "t", text: "x", variant: "high" }, /variant needs model/],
+      [{ title: "t", text: "x", agent: "bad agent" }, /invalid agent/],
+    ]) {
+      const before = server.state.asserts.length
+      const result = await server.call("peer_session_start", input, A)
+      assert.match(result.content, /^Rejected, no session started/)
+      assert.match(result.content, reason)
+      assert.equal(server.state.asserts.length, before)
+    }
+    server.state.deny = true
+    await assert.rejects(server.call("peer_session_start", { title: "t", text: "x" }, A), /permission rejected/)
+    assert.equal(server.state.created.length, 1)
+    server.state.deny = false
+    server.state.createError = "Model not found: nope/x"
+    await assert.rejects(server.call("peer_session_start", { title: "t", text: "x", model: "nope/x" }, A), /no session started: Model not found/)
+  } finally {
+    await server.cleanup()
+  }
+})
+
+test("peer_session_start: off with peerSessions false; the text limit applies", async () => {
+  const off = await fakeServer({ options: { machine: "main", peerSessions: false }, sessions: [session(A, "Planner")] })
+  try {
+    assert.equal(off.state.tools.has("peer_session_start"), false)
+    assert.equal(off.state.tools.has("session_send"), true)
+  } finally {
+    await off.cleanup()
+  }
+  const small = await fakeServer({ options: { machine: "main", maxBytes: 10 }, sessions: [session(A, "Planner")] })
+  try {
+    const result = await small.call("peer_session_start", { title: "t", text: "x".repeat(11) }, A)
+    assert.match(result.content, /11 bytes; the limit is 10/)
+    assert.equal(small.state.created.length, 0)
+  } finally {
+    await small.cleanup()
+  }
+})

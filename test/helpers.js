@@ -29,7 +29,7 @@ export function session(id, title, extra = {}) {
  */
 export async function fakeServer({ options, sessions = [], deny = false }) {
   const dir = await tempDir()
-  const state = { sessions: new Map(sessions.map((item) => [item.id, item])), inbox: [], asserts: [], tools: new Map(), deny }
+  const state = { sessions: new Map(sessions.map((item) => [item.id, item])), inbox: [], asserts: [], created: [], tools: new Map(), deny }
   const context = {
     options: { log: join(dir, "messages.jsonl"), ...options },
     tool: { transform: async (fn) => fn({ add: (tool) => state.tools.set(tool.name, tool) }) },
@@ -44,6 +44,14 @@ export async function fakeServer({ options, sessions = [], deny = false }) {
       get: async ({ sessionID }) => {
         const info = state.sessions.get(sessionID)
         if (!info) throw new Error(`Session not found: ${sessionID}`)
+        return { data: info }
+      },
+      create: async (input) => {
+        state.created.push(input)
+        if (state.createError) throw new Error(state.createError)
+        const id = `ses_peer${state.created.length}`
+        const info = { id, title: input.title ?? "", location: input.location ?? { directory: "/" }, time: { created: 3, updated: 3 } }
+        state.sessions.set(id, info)
         return { data: info }
       },
       synthetic: async (input) => {
